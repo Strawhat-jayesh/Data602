@@ -23,6 +23,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler, PolynomialFeatures
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.neural_network import MLPRegressor
+from lstm_model import LSTMRegressor
 
 HORIZONS = (1, 3, 6, 12, 24)
 ENV_COLS = ('sal', 'ph', 'turb', 'chl', 'temp')
@@ -35,7 +36,8 @@ CONFIGS = {'ridge': [{'alpha': 1.0}, {'alpha': 100.0}],
            'polynomial': [{'alpha': 1.0}, {'alpha': 100.0}],
            'decision_tree': [{'max_depth': 5}, {'max_depth': 10}],
            'random_forest': [{'max_depth': 8}, {'max_depth': None}],
-           'mlp': [{'hidden_layer_sizes': (32, 16)}, {'hidden_layer_sizes': (64, 32)}]}
+           'mlp': [{'hidden_layer_sizes': (32, 16)}, {'hidden_layer_sizes': (64, 32)}],
+           'lstm': [{'hidden_size': 16}]}
 
 
 def write_json(path, obj):
@@ -168,6 +170,8 @@ def split_masks(data, hours, start, end=None):
 
 
 def build_model(name, params):
+    if name == 'lstm':
+        return LSTMRegressor(**params)
     if name == 'linear':
         return make_pipeline(SimpleImputer(strategy='median'), StandardScaler(), LinearRegression())
     if name == 'ridge':
@@ -202,8 +206,12 @@ def build_model(name, params):
 def fit_predict(data, hours, features, name, params, train, test):
     y, _ = target_at(data, hours)
     model = build_model(name, params)
-    model.fit(features.loc[train], (y-data.do).loc[train])
-    predictions = data.do.loc[test].to_numpy()+model.predict(features.loc[test])
+    if name == 'lstm':
+        model.fit(features, y-data.do, train)
+        predictions = data.do.loc[test].to_numpy()+model.predict(features, test)
+    else:
+        model.fit(features.loc[train], (y-data.do).loc[train])
+        predictions = data.do.loc[test].to_numpy()+model.predict(features.loc[test])
     assert np.isfinite(predictions).all()
     return predictions, model
 
