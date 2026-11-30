@@ -47,8 +47,17 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def load_station(path):
+def load_station(path, layer=None):
     raw = pd.read_csv(path)
+    
+    # Filter by layer if specified
+    if layer is not None:
+        if 'Layer' not in raw.columns:
+            raise ValueError("'Layer' column required for layer filtering.")
+        if layer not in raw.Layer.values:
+            raise ValueError(f"Layer '{layer}' not found in data. Available: {sorted(raw.Layer.unique())}")
+        raw = raw[raw.Layer == layer].reset_index(drop=True)
+    
     required = {'DateTime', *NAMES}
     if not required.issubset(raw.columns):
         raise ValueError(f'Missing required columns: {sorted(required-set(raw.columns))}')
@@ -62,6 +71,7 @@ def load_station(path):
     data = raw[list(NAMES)].apply(pd.to_numeric, errors='coerce').rename(columns=NAMES)
     if np.isinf(data.to_numpy()).any():
         raise ValueError('Infinite numeric values require explicit quality review.')
+    
     data.index = pd.DatetimeIndex(time, name='origin_time')
     data = data.sort_index()
     grid = pd.date_range(data.index.min(), data.index.max(), freq=STEP, name='origin_time')
