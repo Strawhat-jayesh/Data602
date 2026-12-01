@@ -105,7 +105,7 @@ def apply_do_policy(data, policy):
     return d
 
 
-def make_features(data, input_set, redundant=False):
+def add_time_series_features(data, input_set, redundant=False):
     # Timestamp shifts give exactly the intended elapsed lag, including across gaps.
     x = pd.DataFrame(index=data.index)
     x['do'] = data.do

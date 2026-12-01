@@ -14,7 +14,7 @@ import pandas as pd
 from sklearn.exceptions import ConvergenceWarning
 from threadpoolctl import threadpool_limits
 from forecast_core import (HORIZONS, CONFIGS, load_station, apply_do_policy,
-    make_features, split_masks, target_at, build_model, scores, detection, sha, write_json)
+    add_time_series_features, split_masks, target_at, build_model, scores, detection, sha, write_json)
 
 PRIMARY_MODELS = ('linear','ridge','polynomial','decision_tree','random_forest','hist_gbm','mlp')
 SECONDARY_MODELS = ('ridge','hist_gbm')
@@ -116,7 +116,7 @@ def run(package):
         assert raw[s].index.max()==pd.Timestamp('2024-10-01 23:45')
     write_json(out/'data_audit.json',audit)
     datasets={(policy,s):apply_do_policy(d,policy) for policy in POLICIES for s,d in raw.items()}
-    features={(policy,s,mode):make_features(d,mode) for (policy,s),d in datasets.items() for mode in INPUTS}
+    features={(policy,s,mode):add_time_series_features(d,mode) for (policy,s),d in datasets.items() for mode in INPUTS}
     fitted={};selected=[];cv=[];splits=[];family_selection=[];fit_count=0
     log_fields=['policy','source','horizon_hours','input_set','model','parameters','stage','fold',
         'fit_seconds','train_n','n_iter','convergence_warning','warnings','final_training_loss']
@@ -284,7 +284,7 @@ def train_and_evaluate(package, station):
     write_json(out/'data_audit.json',{station:audit})
 
     datasets={(policy,station):apply_do_policy(raw,policy) for policy in POLICIES}
-    features={(policy,s,mode):make_features(d,mode) for (policy,s),d in datasets.items() for mode in INPUTS}
+    features={(policy,s,mode):add_time_series_features(d,mode) for (policy,s),d in datasets.items() for mode in INPUTS}
     fitted={};selected=[];cv=[];splits=[];family_selection=[];fit_count=0
 
     log_fields=['policy','source','horizon_hours','input_set','model','parameters','stage','fold',
