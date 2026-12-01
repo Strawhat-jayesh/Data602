@@ -105,11 +105,13 @@ def apply_do_policy(data, policy):
     return d
 
 
-def add_time_series_features(data, input_set, redundant=False):
+def add_time_series_features(data, input_set, redundant=False, lags=None):
     # Timestamp shifts give exactly the intended elapsed lag, including across gaps.
     x = pd.DataFrame(index=data.index)
     x['do'] = data.do
-    for lag in (1, 2, 4, 8, 16, 32):
+    if lags is None:
+        lags = (1, 2, 4, 8, 16, 32)
+    for lag in lags:
         x[f'do_lag{lag}'] = data.do.shift(freq=lag*STEP).reindex(data.index)
     x['do_roll16_mean'] = data.do.rolling(16, min_periods=8).mean()
     x['do_roll96_mean'] = data.do.rolling(96, min_periods=48).mean()
@@ -129,9 +131,11 @@ def add_time_series_features(data, input_set, redundant=False):
     return x
 
 
-def describe_features(data):
+def describe_features(data, lags=None):
     feature_meanings = {'do': 'Current DO (mg/L)'}
-    for lag in (1, 2, 4, 8, 16, 32):
+    if lags is None:
+        lags = (1, 2, 4, 8, 16, 32)
+    for lag in lags:
         feature_meanings[f'do_lag{lag}'] = f'DO {lag * 15} minutes earlier (mg/L)'
     feature_meanings.update({
         'do_roll16_mean': 'Trailing 4-hour mean DO (mg/L)',

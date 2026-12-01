@@ -237,21 +237,23 @@ def run(package):
     print(f'Completed {fit_count} fits; {len(metrics)} metric rows.',flush=True)
 
 
-def train_and_evaluate(package, station):
+def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
+    horizons = HORIZONS if horizons is None else horizons
+    folds = FOLDS if folds is None else folds
     """Train one station and return per-horizon train/test regression and event metrics."""
     out=package/'results'/'single_station'/station
     out.mkdir(parents=True,exist_ok=True)
     path=package/'data'/f'{station}.csv'
     protocol={
         'created_utc':datetime.now(timezone.utc).isoformat(),
-        'question':'How does local forecast performance vary with horizon at one station?',
+        'question':'How far in advance can hypoxic events be predicted before the model stops outperforming a naive persistence baseline?',
         'main_policy':'exclude_negative','sensitivity_policy':'clip_zero',
         'policy_rationale':'Project choice informed by DNR GNV masking guidance, not proof that individual CSV readings have a GNV flag. Clipping is retained for sensitivity and continuity with v1. Each policy is tuned independently using source validation only.',
         'quality_reference':'https://eyesonthebay.dnr.maryland.gov/eyesonthebay/documents/SWM_QAPP_July2023.pdf#page=92',
         'primary_input_set':'combined','secondary_input_set':'do_history',
         'models_by_input':{'combined':PRIMARY_MODELS,'do_history':SECONDARY_MODELS},
-        'horizons_hours':HORIZONS,'evaluation_start':str(CUTOFF),
-        'folds':[{'start':str(a),'exclusive_target_end':str(b)} for a,b in FOLDS],
+        'horizons_hours':horizons,'evaluation_start':str(CUTOFF),
+        'folds':[{'start':str(a),'exclusive_target_end':str(b)} for a,b in folds],
         'parameter_candidates':CONFIGS,
         'model_definitions':{
             'linear':'Ordinary least squares on 24 combined features, with training-only median imputation and scaling.',
@@ -284,7 +286,7 @@ def train_and_evaluate(package, station):
     write_json(out/'data_audit.json',{station:audit})
 
     datasets={(policy,station):apply_do_policy(raw,policy) for policy in POLICIES}
-    features={(policy,s,mode):add_time_series_features(d,mode) for (policy,s),d in datasets.items() for mode in INPUTS}
+    features={(policy,s,mode):add_time_series_features(d,mode, lags=lags) for (policy,s),d in datasets.items() for mode in INPUTS}
     fitted={};selected=[];cv=[];splits=[];family_selection=[];fit_count=0
 
     log_fields=['policy','source','horizon_hours','input_set','model','parameters','stage','fold',
@@ -293,9 +295,9 @@ def train_and_evaluate(package, station):
     with (out/'fit_diagnostics.csv').open('w',newline='') as log:
         writer=csv.DictWriter(log,fieldnames=log_fields);writer.writeheader()
         for (policy,source),d in datasets.items():
-            for h in HORIZONS:
+            for h in horizons:
                 _,_,train,_=split_masks(d,h,CUTOFF)
-                for stage,start,end in [('evaluation_fit',CUTOFF,None)]+[(f'validation_{i}',a,b) for i,(a,b) in enumerate(FOLDS,1)]:
+                for stage,start,end in [('evaluation_fit',CUTOFF,None)]+[(f'validation_{i}',a,b) for i,(a,b) in enumerate(folds,1)]:
                     y,t,tr,va=split_masks(d,h,start,end)
                     splits.append({'policy':policy,'source':source,'horizon_hours':h,'stage':stage,
                         'train_n':int(tr.sum()),'evaluation_n':int(va.sum()),
@@ -308,7 +310,7 @@ def train_and_evaluate(package, station):
                         context={'policy':policy,'source':source,'horizon_hours':h,'input_set':mode,'model':name}
                         for params in CONFIGS[name]:
                             total_loss=0.;total_n=0
-                            for fold,(start,end) in enumerate(FOLDS,1):
+                            for fold,(start,end) in enumerate(folds,1):
                                 y,t,tr,va=split_masks(d,h,start,end)
                                 model,diagnostic=train_model(d,x,h,name,params,tr)
                                 writer.writerow({**context,'parameters':json.dumps(params,sort_keys=True),
@@ -331,7 +333,7 @@ def train_and_evaluate(package, station):
                             'completed_fits':fit_count,'last':context})
                     winner_mae,winner=min(family_scores,key=lambda item:item[0])
                     baseline_loss=0.;baseline_n=0
-                    for fold,(start,end) in enumerate(FOLDS,1):
+                    for fold,(start,end) in enumerate(folds,1):
                         y,t,tr,va=split_masks(d,h,start,end)
                         sc=scores(y.loc[va],d.do.loc[va])
                         cv.append({'policy':policy,'source':source,'horizon_hours':h,
@@ -354,7 +356,7 @@ def train_and_evaluate(package, station):
     winners={(r['policy'],r['source'],r['horizon_hours'],r['input_set']):r['selected_model'] for r in family_selection}
     metrics=[]
     for (policy,source),d in datasets.items():
-        for h in HORIZONS:
+        for h in horizons:
             y,_,train,test=split_masks(d,h,CUTOFF)
             for mode in INPUTS:
                 x=features[policy,source,mode]
