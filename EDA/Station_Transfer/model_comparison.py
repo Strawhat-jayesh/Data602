@@ -9,9 +9,13 @@ from pathlib import Path
 import time
 import warnings
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import make_pipeline
 from threadpoolctl import threadpool_limits
 from forecast_core import (HORIZONS, CONFIGS, load_station, apply_do_policy,
     add_time_series_features, split_masks, target_at, build_model, scores, detection, sha, write_json)
@@ -26,6 +30,45 @@ FOLDS = [(pd.Timestamp(a),pd.Timestamp(b)) for a,b in (
     ('2024-07-20 09:30','2024-08-07 19:00'))]
 
 HYPOXIA = 2.0          # mg/L threshold
+
+
+def prepare_hypoxia_classifier_data(features):
+    """Prepare current-DO hypoxia labels and their predictors."""
+    valid_do = features['do'].notna()
+    X = features.loc[valid_do].drop(columns=['do'])
+    y = (features.loc[valid_do, 'do'] < HYPOXIA).astype(int)
+    if y.nunique() < 2:
+        raise ValueError('The classifier requires both hypoxic and non-hypoxic observations.')
+    empty_features = X.columns[X.isna().all()].tolist()
+    if empty_features:
+        raise ValueError(f'Cannot impute features with no observed values: {empty_features}')
+    return X, y
+
+
+def fit_hypoxia_classifier(X, y):
+    """Fit the in-sample hypoxia feature-importance classifier."""
+    model = make_pipeline(
+        SimpleImputer(strategy='median'),
+        RandomForestClassifier(n_estimators=3000, max_depth=6, max_leaf_nodes=8, random_state=3),
+    )
+    return model.fit(X, y)
+
+
+def plot_hypoxia_feature_importance(model, feature_names):
+    """Plot normalized feature importance for current hypoxia."""
+    feature_importance = model.named_steps['randomforestclassifier'].feature_importances_
+    if feature_importance.sum() == 0:
+        raise ValueError('The classifier found no feature importance to plot.')
+    feature_importance = 100.0 * feature_importance / feature_importance.sum()
+    sorted_idx = np.argsort(feature_importance)
+    pos = np.arange(sorted_idx.shape[0]) + 0.5
+    plt.figure(figsize=(7, 7))
+    plt.title('Current hypoxia feature importance (in-sample)')
+    plt.xlabel('Relative Importance')
+    plt.barh(pos, feature_importance[sorted_idx], color='crimson', align='center')
+    plt.yticks(pos, np.asarray(feature_names)[sorted_idx])
+    plt.show()
+    return feature_importance
 
 
 def models_for(mode):
