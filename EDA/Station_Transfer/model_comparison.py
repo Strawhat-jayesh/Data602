@@ -21,6 +21,8 @@ from forecast_core import (HORIZONS, CONFIGS, load_station, apply_do_policy,
     add_time_series_features, split_masks, target_at, build_model, scores, detection, sha, write_json)
 
 NUM_TOP_FEATURES = 5
+NUM_TOP_FEATURES = 10
+NUM_TOP_FEATURES = 1
 PRIMARY_MODELS = ('linear','ridge','polynomial','decision_tree','random_forest','hist_gbm','mlp')
 SECONDARY_MODELS = ('ridge','hist_gbm')
 POLICIES = ('exclude_negative','clip_zero')
