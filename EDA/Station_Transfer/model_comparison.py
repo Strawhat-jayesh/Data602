@@ -20,6 +20,7 @@ from threadpoolctl import threadpool_limits
 from forecast_core import (HORIZONS, CONFIGS, load_station, apply_do_policy,
     add_time_series_features, split_masks, target_at, build_model, scores, detection, sha, write_json)
 
+NUM_TOP_FEATURES = 5
 PRIMARY_MODELS = ('linear','ridge','polynomial','decision_tree','random_forest','hist_gbm','mlp')
 SECONDARY_MODELS = ('ridge','hist_gbm')
 POLICIES = ('exclude_negative','clip_zero')
@@ -54,7 +55,7 @@ def fit_hypoxia_classifier(X, y):
     return model.fit(X, y)
 
 
-def plot_hypoxia_feature_importance(model, feature_names):
+def plot_hypoxia_feature_importance(model, feature_names, title=None):
     """Plot normalized feature importance for current hypoxia."""
     feature_importance = model.named_steps['randomforestclassifier'].feature_importances_
     if feature_importance.sum() == 0:
@@ -63,7 +64,7 @@ def plot_hypoxia_feature_importance(model, feature_names):
     sorted_idx = np.argsort(feature_importance)
     pos = np.arange(sorted_idx.shape[0]) + 0.5
     plt.figure(figsize=(7, 7))
-    plt.title('Current hypoxia feature importance (in-sample)')
+    plt.title(title or 'Current hypoxia feature importance (in-sample)')
     plt.xlabel('Relative Importance')
     plt.barh(pos, feature_importance[sorted_idx], color='crimson', align='center')
     plt.yticks(pos, np.asarray(feature_names)[sorted_idx])
@@ -71,8 +72,39 @@ def plot_hypoxia_feature_importance(model, feature_names):
     return feature_importance
 
 
+def rank_engineered_features(data, features, selection_end, *, plot=True, plot_title=None):
+    """Rank engineered features for current hypoxia using the full dataset.
+
+    The selection_end argument is retained for compatibility; it does not limit
+    the data used by the classifier.
+    """
+    candidates = [column for column in features if column not in data.columns]
+    if len(candidates) < NUM_TOP_FEATURES:
+        raise ValueError(f'At least {NUM_TOP_FEATURES} engineered features are required.')
+    classifier_data = features.loc[:, candidates].copy()
+    classifier_data['do'] = data['do']
+    X, y = prepare_hypoxia_classifier_data(classifier_data)
+    model = fit_hypoxia_classifier(X, y)
+    importance = model.named_steps['randomforestclassifier'].feature_importances_
+    if importance.sum() == 0:
+        raise ValueError('The classifier found no feature importance to rank.')
+    ranking = (pd.DataFrame({'Feature': candidates, 'Importance': importance})
+               .sort_values(['Importance', 'Feature'], ascending=[False, True])
+               .reset_index(drop=True))
+    if plot:
+        plot_hypoxia_feature_importance(model, X.columns, title=plot_title)
+    return ranking
+
+
+def feature_selection_end(horizons, folds):
+    """Keep feature selection earlier than every validation training target."""
+    if not horizons or not folds:
+        raise ValueError('Feature comparison requires horizons and validation folds.')
+    return min(CUTOFF, *(start for start, _ in folds)) - pd.Timedelta(hours=max(horizons))
+
+
 def models_for(mode):
-    return PRIMARY_MODELS if mode=='combined' else SECONDARY_MODELS
+    return PRIMARY_MODELS if mode in ('combined', 'original', 'top_features') else SECONDARY_MODELS
 
 
 def train_model(data, features, h, name, params, mask):
@@ -280,12 +312,13 @@ def run(package):
     print(f'Completed {fit_count} fits; {len(metrics)} metric rows.',flush=True)
 
 
-def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
+def train_and_evaluate(package, station, horizons=None, lags=None, folds=None, *, top_features):
+    """Train a station using the supplied top-feature DataFrame."""
     horizons = HORIZONS if horizons is None else horizons
     folds = FOLDS if folds is None else folds
-    """Train one station and return per-horizon train/test regression and event metrics."""
-    out=package/'results'/'single_station'/station
+    out=package/'results'/'single_station'/station/'feature_comparison'
     out.mkdir(parents=True,exist_ok=True)
+    write_json(out/'training_progress.json', {'phase':'preparing', 'completed_fits':0})
     path=package/'data'/f'{station}.csv'
     protocol={
         'created_utc':datetime.now(timezone.utc).isoformat(),
@@ -293,22 +326,25 @@ def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
         'main_policy':'exclude_negative','sensitivity_policy':'clip_zero',
         'policy_rationale':'Project choice informed by DNR GNV masking guidance, not proof that individual CSV readings have a GNV flag. Clipping is retained for sensitivity and continuity with v1. Each policy is tuned independently using source validation only.',
         'quality_reference':'https://eyesonthebay.dnr.maryland.gov/eyesonthebay/documents/SWM_QAPP_July2023.pdf#page=92',
-        'primary_input_set':'combined','secondary_input_set':'do_history',
-        'models_by_input':{'combined':PRIMARY_MODELS,'do_history':SECONDARY_MODELS},
+        'primary_input_set':'combined','secondary_input_set':None,
+        'models_by_input':{mode:models_for(mode) for mode in ('original','combined','top_features')},
         'horizons_hours':horizons,'evaluation_start':str(CUTOFF),
         'folds':[{'start':str(a),'exclusive_target_end':str(b)} for a,b in folds],
         'parameter_candidates':CONFIGS,
         'model_definitions':{
-            'linear':'Ordinary least squares on 24 combined features, with training-only median imputation and scaling.',
+            'linear':'Ordinary least squares with training-only median imputation and scaling.',
             'ridge':'Linear Ridge, alpha 1 or 100, training-only imputation and scaling.',
-            'polynomial':'Degree-two terms and pairwise interactions, 324 columns from 24 inputs, with training-only scaling and Ridge alpha 1 or 100. This is regularized quadratic regression, not unregularized polynomial OLS.',
+            'polynomial':'Degree-two terms and pairwise interactions, with training-only scaling and Ridge alpha 1 or 100. This is regularized quadratic regression, not unregularized polynomial OLS.',
             'decision_tree':'DecisionTreeRegressor, min_samples_leaf 20, depth 5 or 10, random_state 0.',
             'random_forest':'100 trees, min_samples_leaf 20, max_features 0.8, depth 8 or unrestricted, random_state 0.',
             'hist_gbm':'150 boosting iterations, learning rate 0.05, L2 1, 7 or 15 leaves, random_state 0; internal early stopping disabled.',
             'mlp':'Feedforward neural network with two hidden ReLU layers: (32,16) or (64,32). Adam, alpha .01, batch 256, learning rate .001, max_iter 400, tol 1e-4, n_iter_no_change 25, seed 0. Inputs and delta targets standardized on source training only. No internal random validation or early stopping. Convergence warnings are retained.'},
-        'selection':'Pooled MAE across three expanding chronological validation folds. Select configuration within each family, then select the ML family with lowest validation MAE before evaluation. Persistence remains a separate baseline.',
+        'selection':'Pooled MAE across chronological validation folds. Select configuration within each family, then select the ML family with lowest validation MAE before evaluation. Persistence remains a separate baseline. The notebook selects top features using the full dataset; top-feature scores have selection leakage and are exploratory.',
         'target':'Future DO at exactly 1,3,6,12,24 elapsed hours. All regressors learn future-minus-current DO; receiving current DO is added back. Primary predictions are not clipped.',
-        'features':'Combined: 9 current/history DO columns plus 15 current/lagged environmental columns (temperature, salinity, pH, turbidity, chlorophyll). No DOSAT, no station IDs, no future inputs, no exact difference redundancies. Secondary: 9 DO-history columns.',
+        'features':'Original measurements, combined current and engineered features, and caller-supplied top features.',
+        'feature_selection':{'selected_features':list(top_features.columns),
+            'lag_steps':list(lags) if lags is not None else None,
+            'data_scope':'Caller-supplied; notebook selection uses the full dataset, including evaluation observations.'},
         'matching':'Identical eligible origins/targets for all forecasts within a policy, horizon, and input set. Missing DO origins/targets excluded, not imputed. No row deletion before lagging.',
         'scope':'Single-station training and evaluation. Train metrics are in-sample; test metrics use held-out future observations.',
         'metrics':'MAE, RMSE, R2, and hypoxia-event precision, recall and F1. Hypoxia is DO strictly below the threshold; undefined metrics are null.',
@@ -322,14 +358,29 @@ def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
             'No per-measurement quality flags or operational telemetry latency model.',
             'Strong predictor collinearity can destabilize coefficient interpretation and extrapolation.']}
 
-    write_json(out/'protocol.json',protocol)
     raw,audit=load_station(path)
     assert raw.index.min()==pd.Timestamp('2024-04-01')
     assert raw.index.max()==pd.Timestamp('2024-10-01 23:45')
     write_json(out/'data_audit.json',{station:audit})
 
     datasets={(policy,station):apply_do_policy(raw,policy) for policy in POLICIES}
-    features={(policy,s,mode):add_time_series_features(d,mode, lags=lags) for (policy,s),d in datasets.items() for mode in INPUTS}
+    input_sets = ('original', 'combined', 'top_features')
+    if not top_features.index.equals(raw.index):
+        raise ValueError('Top-feature rows must match the station data.')
+    features = {}
+    matches_supplied = False
+    for (policy, s), data in datasets.items():
+        combined = add_time_series_features(data, 'combined', lags=lags)
+        policy_top_features = combined.loc[:, top_features.columns]
+        if top_features.equals(policy_top_features):
+            policy_top_features = top_features
+            matches_supplied = True
+        features[policy, s, 'original'] = data
+        features[policy, s, 'combined'] = combined
+        features[policy, s, 'top_features'] = policy_top_features
+    if not matches_supplied:
+        raise ValueError('Top features must match the engineered data for a cleaning policy.')
+    write_json(out/'protocol.json',protocol)
     fitted={};selected=[];cv=[];splits=[];family_selection=[];fit_count=0
 
     log_fields=['policy','source','horizon_hours','input_set','model','parameters','stage','fold',
@@ -346,7 +397,7 @@ def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
                         'train_n':int(tr.sum()),'evaluation_n':int(va.sum()),
                         'train_target_max':str(t[tr].max()),'evaluation_origin_min':str(d.index[va].min()),
                         'evaluation_target_max':str(t[va].max()),'exclusive_target_end':str(end) if end else ''})
-                for mode in INPUTS:
+                for mode in input_sets:
                     x=features[policy,source,mode];family_scores=[]
                     for name in models_for(mode):
                         candidate_scores=[]
@@ -401,7 +452,7 @@ def train_and_evaluate(package, station, horizons =None, lags=None, folds=None):
     for (policy,source),d in datasets.items():
         for h in horizons:
             y,_,train,test=split_masks(d,h,CUTOFF)
-            for mode in INPUTS:
+            for mode in input_sets:
                 x=features[policy,source,mode]
                 winner=winners[policy,source,h,mode]
                 for split,mask in [('train',train),('test',test)]:
